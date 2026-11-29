@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 )
 
@@ -62,24 +63,68 @@ func fetchProduct(
 	return product, nil
 }
 
+func worker(
+	ctx context.Context,
+	id int,
+	jobs <-chan string,
+	wg *sync.WaitGroup,
+) {
+	defer wg.Done()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case sku, ok := <-jobs:
+			if !ok {
+				return
+			}
+
+			p, err := fetchProduct(ctx, sku)
+
+			if err != nil {
+				fmt.Printf("Worker %v: %v %v\n", id, sku, err)
+				continue
+			}
+			fmt.Printf("Worker %v: %v stock=%v price=%v\n", id, sku, p.Stock, p.Price)
+
+		}
+	}
+}
+
 func main() {
+	ctx := context.Background()
 
-	// M1: Create the request context.
-	ctx, cancel := context.WithTimeout(
-		context.Background(),
-		100*time.Millisecond,
-	)
-	defer cancel()
-
-	// M2: Retrieve product information.
-	product, err := fetchProduct(ctx, "IPHONE")
-
-	// M3: Handle the error.
-	if err != nil {
-		fmt.Println(err)
-		return
+	products := []string{
+		"IPHONE",
+		"SAMSUNG",
+		"MACBOOK",
+		"UNKNOWN",
 	}
 
-	// M4: Display the product.
-	fmt.Printf("%+v\n", product)
+	// M1: Create the jobs channel.
+	jobs := make(chan string, 1)
+
+	// M2: Initialize the WaitGroup.
+	wg := new(sync.WaitGroup)
+
+	wg.Add(2)
+
+	// M3: Launch two workers.
+	go worker(ctx, 1, jobs, wg)
+	go worker(ctx, 2, jobs, wg)
+	// M4: Submit products to the channel.
+
+	for _, product := range products {
+		jobs <- product
+	}
+
+	// M5: Close the jobs channel.
+	close(jobs)
+
+	// M6: Wait for workers to finish.
+	wg.Wait()
+
+	// M7: Display the completion message.
+	fmt.Println("Synchronization completed")
 }

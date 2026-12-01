@@ -63,14 +63,23 @@ func fetchProduct(
 	return product, nil
 }
 
+type Result struct {
+	WorkerID int
+	SKU      string
+	Product  Product
+	Err      error
+}
+
 func worker(
 	ctx context.Context,
 	id int,
 	jobs <-chan string,
+	results chan<- Result,
 	wg *sync.WaitGroup,
 ) {
+	// W1: Register worker completion.
 	defer wg.Done()
-
+	// W2: Receive jobs.
 	for {
 		select {
 		case <-ctx.Done():
@@ -79,17 +88,33 @@ func worker(
 			if !ok {
 				return
 			}
-
-			p, err := fetchProduct(ctx, sku)
+			product, err := fetchProduct(ctx, sku)
 
 			if err != nil {
-				fmt.Printf("Worker %v: %v %v\n", id, sku, err)
+				results <- Result{
+					WorkerID: id,
+					SKU:      sku,
+					Product:  Product{},
+					Err:      err,
+				}
 				continue
 			}
-			fmt.Printf("Worker %v: %v stock=%v price=%v\n", id, sku, p.Stock, p.Price)
 
+			results <- Result{
+				WorkerID: id,
+				SKU:      sku,
+				Product: Product{
+					SKU:   product.SKU,
+					Stock: product.Stock,
+					Price: product.Price,
+				},
+				Err: nil,
+			}
 		}
 	}
+	// W3: Fetch product information.
+
+	// W4: Send the result.
 }
 
 func main() {
@@ -102,29 +127,59 @@ func main() {
 		"UNKNOWN",
 	}
 
-	// M1: Create the jobs channel.
+	// M1: Create channels.
 	jobs := make(chan string, 1)
+
+	results := make(chan Result)
 
 	// M2: Initialize the WaitGroup.
 	wg := new(sync.WaitGroup)
 
 	wg.Add(2)
-
 	// M3: Launch two workers.
-	go worker(ctx, 1, jobs, wg)
-	go worker(ctx, 2, jobs, wg)
-	// M4: Submit products to the channel.
+	go worker(ctx, 1, jobs, results, wg)
+	go worker(ctx, 2, jobs, results, wg)
+
+	// M4: Launch the producer goroutine.
+	go producer(jobs, products)
+	// M5: Launch the coordinator goroutine.
+	go coordinator(wg, results)
+
+	successful := 0
+	failed := 0
+
+	// M6: Collect and process results.
+	for result := range results {
+		if result.Err == nil {
+			successful++
+			fmt.Printf("Worker %v: %v stock=%v price=%v\n", result.WorkerID, result.SKU, result.Product.Stock, result.Product.Price)
+			continue
+		}
+		failed++
+		fmt.Printf("Worker %v: %v %v\n", result.WorkerID, result.SKU, result.Err)
+
+	}
+	// M7: Display final statistics.
+	fmt.Println("Successful:", successful)
+	fmt.Println("Failed:", failed)
+	fmt.Println("Synchronization completed")
+}
+
+func coordinator(
+	wg *sync.WaitGroup,
+	results chan<- Result,
+) {
+	wg.Wait()
+	close(results)
+}
+
+func producer(
+	jobs chan<- string,
+	products []string,
+) {
+	defer close(jobs)
 
 	for _, product := range products {
 		jobs <- product
 	}
-
-	// M5: Close the jobs channel.
-	close(jobs)
-
-	// M6: Wait for workers to finish.
-	wg.Wait()
-
-	// M7: Display the completion message.
-	fmt.Println("Synchronization completed")
 }

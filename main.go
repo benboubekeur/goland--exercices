@@ -14,12 +14,19 @@ type Product struct {
 	Price int
 }
 
+type Result struct {
+	WorkerID int
+	SKU      string
+	Product  Product
+	Err      error
+}
+
 func fetchProduct(
 	ctx context.Context,
 	sku string,
 ) (Product, error) {
 
-	// 1. Define available products.
+	// F1: Define simulated ERP data.
 	products := map[string]Product{
 		"IPHONE": {
 			SKU:   "IPHONE",
@@ -38,36 +45,62 @@ func fetchProduct(
 		},
 	}
 
-	// 2. Create a timer to simulate ERP latency.
+	// F2: Simulate ERP response time.
 	timer := time.NewTimer(500 * time.Millisecond)
 	defer timer.Stop()
 
-	// 3. Wait for either cancellation or the ERP response.
+	// F3: Wait for the response or cancellation.
 	select {
 	case <-ctx.Done():
 		return Product{}, ctx.Err()
 
 	case <-timer.C:
-		// ERP responded. Continue execution.
 	}
 
-	// 4. Retrieve the product.
+	// F4: Check cancellation before proceeding.
+	if err := ctx.Err(); err != nil {
+		return Product{}, err
+	}
+
+	// F5: Retrieve the product.
 	product, ok := products[sku]
 
-	// 5. Check whether the product exists.
 	if !ok {
 		return Product{}, errors.New("product not found")
 	}
 
-	// 6. Return the product.
 	return product, nil
 }
 
-type Result struct {
-	WorkerID int
-	SKU      string
-	Product  Product
-	Err      error
+func producer(
+	ctx context.Context,
+	jobs chan<- string,
+	products []string,
+	done chan<- struct{},
+) {
+
+	// P1: Register cleanup.
+	// LIFO: jobs closes first, then done.
+	defer close(done)
+	defer close(jobs)
+
+	for _, sku := range products {
+
+		// P2: Check cancellation before sending.
+		if ctx.Err() != nil {
+			return
+		}
+
+		// P3: Submit a job or observe cancellation.
+		select {
+		case <-ctx.Done():
+			return
+
+		case jobs <- sku:
+		}
+	}
+
+	// P4: Return and execute deferred cleanup.
 }
 
 func worker(
@@ -77,109 +110,145 @@ func worker(
 	results chan<- Result,
 	wg *sync.WaitGroup,
 ) {
+
 	// W1: Register worker completion.
 	defer wg.Done()
-	// W2: Receive jobs.
+
 	for {
+
+		// W2: Stop if the context is cancelled.
+		if ctx.Err() != nil {
+			return
+		}
+
+		// W3: Receive a job or observe cancellation.
 		select {
 		case <-ctx.Done():
 			return
+
 		case sku, ok := <-jobs:
+
 			if !ok {
 				return
 			}
+
+			// W4: Fetch product information.
 			product, err := fetchProduct(ctx, sku)
 
-			if err != nil {
-				results <- Result{
-					WorkerID: id,
-					SKU:      sku,
-					Product:  Product{},
-					Err:      err,
-				}
-				continue
-			}
-
+			// W5: Send exactly one result per received job.
 			results <- Result{
 				WorkerID: id,
 				SKU:      sku,
-				Product: Product{
-					SKU:   product.SKU,
-					Stock: product.Stock,
-					Price: product.Price,
-				},
-				Err: nil,
+				Product:  product,
+				Err:      err,
 			}
 		}
 	}
-	// W3: Fetch product information.
-
-	// W4: Send the result.
-}
-
-func main() {
-	ctx := context.Background()
-
-	products := []string{
-		"IPHONE",
-		"SAMSUNG",
-		"MACBOOK",
-		"UNKNOWN",
-	}
-
-	// M1: Create channels.
-	jobs := make(chan string, 1)
-
-	results := make(chan Result)
-
-	// M2: Initialize the WaitGroup.
-	wg := new(sync.WaitGroup)
-
-	wg.Add(2)
-	// M3: Launch two workers.
-	go worker(ctx, 1, jobs, results, wg)
-	go worker(ctx, 2, jobs, results, wg)
-
-	// M4: Launch the producer goroutine.
-	go producer(jobs, products)
-	// M5: Launch the coordinator goroutine.
-	go coordinator(wg, results)
-
-	successful := 0
-	failed := 0
-
-	// M6: Collect and process results.
-	for result := range results {
-		if result.Err == nil {
-			successful++
-			fmt.Printf("Worker %v: %v stock=%v price=%v\n", result.WorkerID, result.SKU, result.Product.Stock, result.Product.Price)
-			continue
-		}
-		failed++
-		fmt.Printf("Worker %v: %v %v\n", result.WorkerID, result.SKU, result.Err)
-
-	}
-	// M7: Display final statistics.
-	fmt.Println("Successful:", successful)
-	fmt.Println("Failed:", failed)
-	fmt.Println("Synchronization completed")
 }
 
 func coordinator(
 	wg *sync.WaitGroup,
 	results chan<- Result,
 ) {
+
+	// C1: Wait for all workers to finish.
 	wg.Wait()
+
+	// C2: No more results can be sent.
 	close(results)
 }
 
-func producer(
-	jobs chan<- string,
-	products []string,
-) {
-	defer close(jobs)
+func main() {
 
-	for _, product := range products {
-		jobs <- product
+	// M1: Create the global synchronization timeout.
+	ctx, cancel := context.WithTimeout(
+		context.Background(),
+		750*time.Millisecond,
+	)
+	defer cancel()
+
+	products := []string{
+		"IPHONE",
+		"SAMSUNG",
+		"MACBOOK",
+		"UNKNOWN",
+		"AIRPODS",
+		"WATCH",
 	}
+
+	// M2: Create communication channels.
+	jobs := make(chan string, 1)
+	results := make(chan Result)
+	producerDone := make(chan struct{})
+
+	// M3: Initialize and launch workers.
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	go worker(ctx, 1, jobs, results, &wg)
+	go worker(ctx, 2, jobs, results, &wg)
+
+	// M4: Launch the producer.
+	go producer(ctx, jobs, products, producerDone)
+
+	// M5: Launch the completion coordinator.
+	go coordinator(&wg, results)
+
+	successful := 0
+	failed := 0
+	canceled := 0
+
+	// M6: Collect results, even after cancellation.
+	for result := range results {
+
+		switch {
+
+		case result.Err == nil:
+			successful++
+
+			fmt.Printf(
+				"Worker %d: %s stock=%d price=%d\n",
+				result.WorkerID,
+				result.SKU,
+				result.Product.Stock,
+				result.Product.Price,
+			)
+
+		case errors.Is(result.Err, context.Canceled),
+			errors.Is(result.Err, context.DeadlineExceeded):
+
+			canceled++
+
+			fmt.Printf(
+				"Worker %d: %s %v\n",
+				result.WorkerID,
+				result.SKU,
+				result.Err,
+			)
+
+		default:
+			failed++
+
+			fmt.Printf(
+				"Worker %d: %s %v\n",
+				result.WorkerID,
+				result.SKU,
+				result.Err,
+			)
+		}
+	}
+
+	// M7: Confirm producer completion.
+	<-producerDone
+
+	// M8: Calculate unprocessed products.
+	unprocessed := len(products) -
+		(successful + failed + canceled)
+
+	// M9: Display final statistics.
+	fmt.Println("Successful:", successful)
+	fmt.Println("Failed:", failed)
+	fmt.Println("Canceled:", canceled)
+	fmt.Println("Unprocessed:", unprocessed)
+	fmt.Println("Synchronization completed")
 }

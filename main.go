@@ -8,6 +8,9 @@ import (
 	"time"
 )
 
+var ErrTemporary = errors.New("temporary ERP failure")
+var ErrProductNotFound = errors.New("product not found")
+
 type Product struct {
 	SKU   string
 	Stock int
@@ -24,6 +27,7 @@ type Result struct {
 func fetchProduct(
 	ctx context.Context,
 	sku string,
+	attempt int,
 ) (Product, error) {
 
 	// F1: Define simulated ERP data.
@@ -45,31 +49,109 @@ func fetchProduct(
 		},
 	}
 
-	// F2: Simulate ERP response time.
-	timer := time.NewTimer(500 * time.Millisecond)
-	defer timer.Stop()
-
-	// F3: Wait for the response or cancellation.
-	select {
-	case <-ctx.Done():
-		return Product{}, ctx.Err()
-
-	case <-timer.C:
-	}
-
-	// F4: Check cancellation before proceeding.
-	if err := ctx.Err(); err != nil {
+	// F2: Simulate a cancellable ERP request.
+	if err := waitWithContext(
+		ctx,
+		500*time.Millisecond,
+	); err != nil {
 		return Product{}, err
 	}
 
-	// F5: Retrieve the product.
+	// F3: Simulate temporary failures.
+	if (sku == "IPHONE" && attempt < 3) || sku == "AIRPODS" {
+		return Product{}, fmt.Errorf(
+			"HTTP 503: %w",
+			ErrTemporary,
+		)
+	}
+
+	// F4: Retrieve the product.
 	product, ok := products[sku]
 
 	if !ok {
-		return Product{}, errors.New("product not found")
+		return Product{}, fmt.Errorf(
+			"HTTP 404: %w",
+			ErrProductNotFound,
+		)
 	}
 
 	return product, nil
+}
+
+func waitWithContext(
+	ctx context.Context,
+	delay time.Duration,
+) error {
+
+	// D1: Create the timer and register cleanup.
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+
+	// D2: Wait for either event.
+	select {
+	case <-ctx.Done():
+	case <-timer.C:
+	}
+
+	// D3: Return the current cancellation status.
+	return ctx.Err()
+}
+
+func fetchWithRetry(
+	ctx context.Context,
+	sku string,
+) (Product, error) {
+
+	const maxAttempts = 3
+	delay := 200 * time.Millisecond
+
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+
+		// R1: Check cancellation before each attempt.
+		if err := ctx.Err(); err != nil {
+			return Product{}, err
+		}
+
+		// R2: Execute the ERP request.
+		product, err := fetchProduct(ctx, sku, attempt)
+
+		// R3: Return immediately on success.
+		if err == nil {
+			return product, nil
+		}
+
+		// R4: Retry only temporary errors.
+		if !errors.Is(err, ErrTemporary) {
+			return Product{}, err
+		}
+
+		// R5: Preserve the last error when attempts
+		// are exhausted.
+		if attempt == maxAttempts {
+			return Product{}, fmt.Errorf(
+				"retry attempts exhausted (%d): %w",
+				attempt,
+				err,
+			)
+		}
+
+		fmt.Printf(
+			"%s: attempt %d failed, retrying in %v\n",
+			sku,
+			attempt,
+			delay,
+		)
+
+		// R6: Wait before retrying.
+		if err := waitWithContext(ctx, delay); err != nil {
+			return Product{}, err
+		}
+
+		// R7: Apply exponential backoff.
+		delay *= 2
+	}
+
+	return Product{}, errors.New("unexpected retry state")
 }
 
 func producer(
@@ -79,14 +161,14 @@ func producer(
 	done chan<- struct{},
 ) {
 
-	// P1: Register cleanup.
-	// LIFO: jobs closes first, then done.
+	// P1: Close jobs first, then signal completion.
+	// Deferred functions execute in reverse order.
 	defer close(done)
 	defer close(jobs)
 
 	for _, sku := range products {
 
-		// P2: Check cancellation before sending.
+		// P2: Stop submitting if cancelled.
 		if ctx.Err() != nil {
 			return
 		}
@@ -99,8 +181,6 @@ func producer(
 		case jobs <- sku:
 		}
 	}
-
-	// P4: Return and execute deferred cleanup.
 }
 
 func worker(
@@ -116,7 +196,7 @@ func worker(
 
 	for {
 
-		// W2: Stop if the context is cancelled.
+		// W2: Check cancellation before receiving.
 		if ctx.Err() != nil {
 			return
 		}
@@ -132,10 +212,10 @@ func worker(
 				return
 			}
 
-			// W4: Fetch product information.
-			product, err := fetchProduct(ctx, sku)
+			// W4: Fetch the product with retries.
+			product, err := fetchWithRetry(ctx, sku)
 
-			// W5: Send exactly one result per received job.
+			// W5: Send exactly one final result.
 			results <- Result{
 				WorkerID: id,
 				SKU:      sku,
@@ -151,19 +231,19 @@ func coordinator(
 	results chan<- Result,
 ) {
 
-	// C1: Wait for all workers to finish.
+	// C1: Wait for all workers.
 	wg.Wait()
 
-	// C2: No more results can be sent.
+	// C2: Close results after all sends are complete.
 	close(results)
 }
 
 func main() {
 
-	// M1: Create the global synchronization timeout.
+	// M1: Create the global synchronization deadline.
 	ctx, cancel := context.WithTimeout(
 		context.Background(),
-		750*time.Millisecond,
+		5*time.Second,
 	)
 	defer cancel()
 
@@ -181,7 +261,7 @@ func main() {
 	results := make(chan Result)
 	producerDone := make(chan struct{})
 
-	// M3: Initialize and launch workers.
+	// M3: Initialize and launch two workers.
 	var wg sync.WaitGroup
 	wg.Add(2)
 
@@ -191,12 +271,10 @@ func main() {
 	// M4: Launch the producer.
 	go producer(ctx, jobs, products, producerDone)
 
-	// M5: Launch the completion coordinator.
+	// M5: Launch the coordinator.
 	go coordinator(&wg, results)
 
-	successful := 0
-	failed := 0
-	canceled := 0
+	successful, failed, canceled := 0, 0, 0
 
 	// M6: Collect results, even after cancellation.
 	for result := range results {

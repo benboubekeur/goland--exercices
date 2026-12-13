@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -101,6 +102,7 @@ func waitWithContext(
 func fetchWithRetry(
 	ctx context.Context,
 	sku string,
+	stats *SyncStats,
 ) (Product, error) {
 
 	const maxAttempts = 3
@@ -113,8 +115,14 @@ func fetchWithRetry(
 			return Product{}, err
 		}
 
-		// R2: Execute the ERP request.
+		// R2.1: Record the beginning of an ERP attempt.
+		stats.BeginRequest(attempt)
+
+		// R2.2: Execute the ERP request.
 		product, err := fetchProduct(ctx, sku, attempt)
+
+		// R2.3: Record request completion.
+		stats.EndRequest()
 
 		// R3: Return immediately on success.
 		if err == nil {
@@ -189,6 +197,7 @@ func worker(
 	id int,
 	jobs <-chan string,
 	results chan<- Result,
+	stats *SyncStats,
 	wg *sync.WaitGroup,
 ) {
 
@@ -213,8 +222,11 @@ func worker(
 				return
 			}
 
-			// W4: Fetch the product with retries.
-			product, err := fetchWithRetry(ctx, sku)
+			// W4.1: Worker becomes busy.
+			stats.BeginJob()
+
+			// W4.2: Fetch the product, including retries.
+			product, err := fetchWithRetry(ctx, sku, stats)
 
 			// W5: Send exactly one final result.
 			results <- Result{
@@ -223,6 +235,32 @@ func worker(
 				Product:  product,
 				Err:      err,
 			}
+			// W6: Worker is no longer assigned to this job.
+			stats.EndJob()
+		}
+	}
+}
+func monitor(
+	stats *SyncStats,
+	done <-chan struct{},
+	wg *sync.WaitGroup,
+) {
+	// L1: Register goroutine completion.
+	defer wg.Done()
+
+	// L2: Create a ticker.
+	ticker := time.NewTicker(250 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		select {
+
+		case <-done:
+			return
+
+		case <-ticker.C:
+
+			fmt.Printf("[Monitor] %+v\n", stats.Snapshot())
 		}
 	}
 }
@@ -267,6 +305,20 @@ func (c *ProductCache) Get(sku string) (Product, bool) {
 	product, ok := c.products[sku]
 
 	return product, ok
+}
+
+type SyncStats struct {
+	requests      atomic.Int64
+	retries       atomic.Int64
+	activeWorkers atomic.Int64
+	inFlight      atomic.Int64
+}
+
+type StatsSnapshot struct {
+	Requests      int64
+	Retries       int64
+	ActiveWorkers int64
+	InFlight      int64
 }
 
 func (c *ProductCache) Set(product Product) {
@@ -321,8 +373,48 @@ func customer(
 	}
 }
 
+func (s *SyncStats) BeginRequest(attempt int) {
+
+	// S1: Increment total requests.
+	s.requests.Add(1)
+
+	// S2: Increment retries if attempt > 1.
+	if attempt > 1 {
+		s.retries.Add(1)
+	}
+	s.inFlight.Add(1)
+	// S3: Increment in-flight requests.
+}
+
+func (s *SyncStats) EndRequest() {
+	s.inFlight.Add(-1)
+	// S4: Decrement in-flight requests.
+}
+func (s *SyncStats) BeginJob() {
+
+	// S5: Increment active workers.
+	s.activeWorkers.Add(1)
+}
+
+func (s *SyncStats) EndJob() {
+
+	// S6: Decrement active workers.
+	s.activeWorkers.Add(-1)
+}
+func (s *SyncStats) Snapshot() StatsSnapshot {
+
+	// S7: Read each atomic counter using Load().
+	return StatsSnapshot{
+		Requests:      s.requests.Load(),
+		Retries:       s.retries.Load(),
+		ActiveWorkers: s.activeWorkers.Load(),
+		InFlight:      s.inFlight.Load(),
+	}
+}
 func main() {
 
+	stats := &SyncStats{}
+	monitorDone := make(chan struct{})
 	// M1: Create the global synchronization deadline.
 	ctx, cancel := context.WithTimeout(
 		context.Background(),
@@ -346,7 +438,8 @@ func main() {
 		Stock: 30,
 		Price: 170000,
 	})
-
+	var monitorWG sync.WaitGroup
+	monitorWG.Add(1)
 	// M2: Create communication channels.
 	jobs := make(chan string, 1)
 	results := make(chan Result)
@@ -362,8 +455,10 @@ func main() {
 	for id := 1; id <= 3; id++ {
 		go customer(ctx, id, cache, &customerWG)
 	}
-	go worker(ctx, 1, jobs, results, &wg)
-	go worker(ctx, 2, jobs, results, &wg)
+	go monitor(stats, monitorDone, &monitorWG)
+
+	go worker(ctx, 1, jobs, results, stats, &wg)
+	go worker(ctx, 2, jobs, results, stats, &wg)
 
 	// M4: Launch the producer.
 	go producer(ctx, jobs, products, producerDone)
@@ -416,9 +511,22 @@ func main() {
 	}
 
 	// M7: Confirm producer completion.
+	// M7.1: Confirm producer completion.
 	<-producerDone
 
+	// M7.2: Request monitor termination.
+	close(monitorDone)
+
+	// M7.3: Confirm monitor termination.
+	monitorWG.Wait()
+
+	// M7.4: Confirm customer termination.
 	customerWG.Wait()
+
+	// Retrieve the final statistics.
+	finalStats := stats.Snapshot()
+
+	fmt.Printf("Final statistics: %+v\n", finalStats)
 
 	fmt.Printf("Final cache: %+v\n", cache.Snapshot())
 

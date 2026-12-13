@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"sync"
 	"time"
 )
@@ -238,6 +239,88 @@ func coordinator(
 	close(results)
 }
 
+type ProductCache struct {
+	mu       sync.RWMutex
+	products map[string]Product
+}
+
+func NewProductCache() *ProductCache {
+
+	// C1: Initialize the products map.
+	productCache := &ProductCache{
+		products: make(map[string]Product),
+	}
+
+	// C2: Return a pointer to ProductCache.
+	return productCache
+}
+
+func (c *ProductCache) Get(sku string) (Product, bool) {
+
+	// G1: Acquire a read lock.
+	c.mu.RLock()
+
+	// G2: Register lock release.
+	defer c.mu.RUnlock()
+
+	// G3: Retrieve and return the product.
+	product, ok := c.products[sku]
+
+	return product, ok
+}
+
+func (c *ProductCache) Set(product Product) {
+
+	// S1: Acquire an exclusive write lock.
+	c.mu.Lock()
+	// S2: Register lock release.
+	defer c.mu.Unlock()
+
+	// S3: Insert or update the product.
+	c.products[product.SKU] = product
+}
+
+func (c *ProductCache) Snapshot() map[string]Product {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	return maps.Clone(c.products)
+}
+
+func customer(
+	ctx context.Context,
+	id int,
+	cache *ProductCache,
+	wg *sync.WaitGroup,
+) {
+	// U1: Register customer completion.
+	defer wg.Done()
+
+	delay := 300 * time.Millisecond
+
+	for range 10 {
+
+		// U2: Check context cancellation.
+
+		if ctx.Err() != nil {
+			return
+		}
+
+		// U3: Retrieve IPHONE from the cache.
+		iphone, ok := cache.Get("IPHONE")
+
+		// U4: Print the retrieved stock and price.
+		if ok {
+			fmt.Printf("Cusomer %v stock %v price %v \n", id, iphone.Stock, iphone.Price)
+		}
+
+		// U5: Wait 300ms using waitWithContext().
+		if err := waitWithContext(ctx, delay); err != nil {
+			return
+		}
+	}
+}
+
 func main() {
 
 	// M1: Create the global synchronization deadline.
@@ -255,6 +338,14 @@ func main() {
 		"AIRPODS",
 		"WATCH",
 	}
+	cache := NewProductCache()
+
+	// Simulate previously synchronized inventory.
+	cache.Set(Product{
+		SKU:   "IPHONE",
+		Stock: 30,
+		Price: 170000,
+	})
 
 	// M2: Create communication channels.
 	jobs := make(chan string, 1)
@@ -265,6 +356,12 @@ func main() {
 	var wg sync.WaitGroup
 	wg.Add(2)
 
+	var customerWG sync.WaitGroup
+	customerWG.Add(3)
+
+	for id := 1; id <= 3; id++ {
+		go customer(ctx, id, cache, &customerWG)
+	}
 	go worker(ctx, 1, jobs, results, &wg)
 	go worker(ctx, 2, jobs, results, &wg)
 
@@ -284,9 +381,11 @@ func main() {
 		case result.Err == nil:
 			successful++
 
+			// Update the shared product cache.
+			cache.Set(result.Product)
+
 			fmt.Printf(
-				"Worker %d: %s stock=%d price=%d\n",
-				result.WorkerID,
+				"Updated %s: stock=%d price=%d\n",
 				result.SKU,
 				result.Product.Stock,
 				result.Product.Price,
@@ -318,6 +417,10 @@ func main() {
 
 	// M7: Confirm producer completion.
 	<-producerDone
+
+	customerWG.Wait()
+
+	fmt.Printf("Final cache: %+v\n", cache.Snapshot())
 
 	// M8: Calculate unprocessed products.
 	unprocessed := len(products) -

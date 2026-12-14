@@ -1,9 +1,15 @@
 package main
 
 import (
+	"encoding/json"
+	"fmt"
+	"log"
+	"net/http"
+)
+
+import (
 	"context"
 	"errors"
-	"fmt"
 	"maps"
 	"sync"
 	"sync/atomic"
@@ -14,9 +20,9 @@ var ErrTemporary = errors.New("temporary ERP failure")
 var ErrProductNotFound = errors.New("product not found")
 
 type Product struct {
-	SKU   string
-	Stock int
-	Price int
+	SKU   string `json:"sku"`
+	Stock int    `json:"stock"`
+	Price int    `json:"price"`
 }
 
 type Result struct {
@@ -315,10 +321,10 @@ type SyncStats struct {
 }
 
 type StatsSnapshot struct {
-	Requests      int64
-	Retries       int64
-	ActiveWorkers int64
-	InFlight      int64
+	Requests      int64 `json:"requests"`
+	Retries       int64 `json:"retries"`
+	ActiveWorkers int64 `json:"active_workers"`
+	InFlight      int64 `json:"in_flight"`
 }
 
 func (c *ProductCache) Set(product Product) {
@@ -411,133 +417,139 @@ func (s *SyncStats) Snapshot() StatsSnapshot {
 		InFlight:      s.inFlight.Load(),
 	}
 }
+
+type API struct {
+	cache *ProductCache
+	stats *SyncStats
+}
+
+func NewAPI(
+	cache *ProductCache,
+	stats *SyncStats,
+) *API {
+	return &API{
+		cache: cache,
+		stats: stats,
+	}
+}
+
+func (a *API) Health(
+	w http.ResponseWriter,
+	r *http.Request,
+) {
+	w.Header().Set("Content-Type", "application/json")
+
+	json.NewEncoder(w).Encode(map[string]string{
+		"status": "ok",
+	})
+}
+func (a *API) GetProduct(
+	w http.ResponseWriter,
+	r *http.Request,
+) {
+
+	// H1: Extract the SKU from the URL.
+	sku := r.PathValue("sku")
+
+	// H2: Retrieve product from the cache.
+	product, ok := a.cache.Get(sku)
+
+	// H3: Set the response content type.
+	w.Header().Set(
+		"Content-Type",
+		"application/json",
+	)
+
+	// H4: Handle missing products.
+	if !ok {
+		w.WriteHeader(http.StatusNotFound)
+
+		json.NewEncoder(w).Encode(
+			map[string]string{
+				"error": "product not found",
+			},
+		)
+
+		return
+	}
+
+	// H5: Return the product as JSON.
+	json.NewEncoder(w).Encode(product)
+}
+
+func (a *API) GetProducts(
+	w http.ResponseWriter,
+	r *http.Request,
+) {
+	// H1: Retrieve an independent snapshot.
+	productsSnapshot := a.cache.Snapshot()
+
+	// H2: Initialize an empty slice with reserved capacity.
+	products := make([]Product, 0, len(productsSnapshot))
+
+	// H3: Populate the slice.
+	for _, product := range productsSnapshot {
+		products = append(products, product)
+	}
+
+	// H4: Return JSON.
+	w.Header().Set("Content-Type", "application/json")
+
+	json.NewEncoder(w).Encode(products)
+}
+
+func (a *API) GetStats(
+	w http.ResponseWriter,
+	r *http.Request,
+) {
+	// H1: Safely read atomic counters.
+	stats := a.stats.Snapshot()
+
+	// H2: Return JSON.
+	w.Header().Set("Content-Type", "application/json")
+
+	json.NewEncoder(w).Encode(stats)
+}
 func main() {
 
-	stats := &SyncStats{}
-	monitorDone := make(chan struct{})
-	// M1: Create the global synchronization deadline.
-	ctx, cancel := context.WithTimeout(
-		context.Background(),
-		5*time.Second,
-	)
-	defer cancel()
-
-	products := []string{
-		"IPHONE",
-		"SAMSUNG",
-		"MACBOOK",
-		"UNKNOWN",
-		"AIRPODS",
-		"WATCH",
-	}
+	// M1: Initialize shared dependencies.
 	cache := NewProductCache()
+	stats := &SyncStats{}
 
-	// Simulate previously synchronized inventory.
+	// M2: Seed the cache.
 	cache.Set(Product{
 		SKU:   "IPHONE",
 		Stock: 30,
 		Price: 170000,
 	})
-	var monitorWG sync.WaitGroup
-	monitorWG.Add(1)
-	// M2: Create communication channels.
-	jobs := make(chan string, 1)
-	results := make(chan Result)
-	producerDone := make(chan struct{})
 
-	// M3: Initialize and launch two workers.
-	var wg sync.WaitGroup
-	wg.Add(2)
+	cache.Set(Product{
+		SKU:   "SAMSUNG",
+		Stock: 20,
+		Price: 150000,
+	})
 
-	var customerWG sync.WaitGroup
-	customerWG.Add(3)
+	// M3: Initialize the API.
+	api := NewAPI(cache, stats)
 
-	for id := 1; id <= 3; id++ {
-		go customer(ctx, id, cache, &customerWG)
-	}
-	go monitor(stats, monitorDone, &monitorWG)
+	// M4: Register routes.
+	mux := http.NewServeMux()
 
-	go worker(ctx, 1, jobs, results, stats, &wg)
-	go worker(ctx, 2, jobs, results, stats, &wg)
+	mux.HandleFunc("GET /health", api.Health)
 
-	// M4: Launch the producer.
-	go producer(ctx, jobs, products, producerDone)
+	mux.HandleFunc("GET /products", api.GetProducts)
 
-	// M5: Launch the coordinator.
-	go coordinator(&wg, results)
+	mux.HandleFunc(
+		"GET /products/{sku}",
+		api.GetProduct,
+	)
 
-	successful, failed, canceled := 0, 0, 0
+	mux.HandleFunc("GET /stats", api.GetStats)
 
-	// M6: Collect results, even after cancellation.
-	for result := range results {
+	// M5: Start the HTTP server.
+	log.Println("Server running on port 8080")
 
-		switch {
-
-		case result.Err == nil:
-			successful++
-
-			// Update the shared product cache.
-			cache.Set(result.Product)
-
-			fmt.Printf(
-				"Updated %s: stock=%d price=%d\n",
-				result.SKU,
-				result.Product.Stock,
-				result.Product.Price,
-			)
-
-		case errors.Is(result.Err, context.Canceled),
-			errors.Is(result.Err, context.DeadlineExceeded):
-
-			canceled++
-
-			fmt.Printf(
-				"Worker %d: %s %v\n",
-				result.WorkerID,
-				result.SKU,
-				result.Err,
-			)
-
-		default:
-			failed++
-
-			fmt.Printf(
-				"Worker %d: %s %v\n",
-				result.WorkerID,
-				result.SKU,
-				result.Err,
-			)
-		}
-	}
-
-	// M7: Confirm producer completion.
-	// M7.1: Confirm producer completion.
-	<-producerDone
-
-	// M7.2: Request monitor termination.
-	close(monitorDone)
-
-	// M7.3: Confirm monitor termination.
-	monitorWG.Wait()
-
-	// M7.4: Confirm customer termination.
-	customerWG.Wait()
-
-	// Retrieve the final statistics.
-	finalStats := stats.Snapshot()
-
-	fmt.Printf("Final statistics: %+v\n", finalStats)
-
-	fmt.Printf("Final cache: %+v\n", cache.Snapshot())
-
-	// M8: Calculate unprocessed products.
-	unprocessed := len(products) -
-		(successful + failed + canceled)
-
-	// M9: Display final statistics.
-	fmt.Println("Successful:", successful)
-	fmt.Println("Failed:", failed)
-	fmt.Println("Canceled:", canceled)
-	fmt.Println("Unprocessed:", unprocessed)
-	fmt.Println("Synchronization completed")
+	log.Fatal(
+		http.ListenAndServe(":8080", mux),
+	)
 }
